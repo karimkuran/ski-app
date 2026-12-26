@@ -1,0 +1,197 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Mammoth Meetup</title>
+<link rel="manifest" href="manifest.json">
+<link rel="apple-touch-icon" href="icon-192.png">
+<meta name="theme-color" content="#0b4f8a">
+<style>
+*{box-sizing:border-box}
+body{margin:0;height:100dvh;display:flex;flex-direction:column;font:16px system-ui,sans-serif;background:#eef3f8;color:#102a43}
+svg{flex:1;min-height:0;width:100%;touch-action:none}
+#panel{padding:10px 12px calc(10px + env(safe-area-inset-bottom));background:#fff}
+select,button{font:inherit;padding:11px;border:1px solid #9fb3c8;border-radius:8px;background:#fff;color:#102a43}
+button{font-weight:600}select{width:100%;margin-bottom:8px}
+.row{display:flex;gap:8px}.row button{flex:1}
+#msg{margin:0 0 8px;font-weight:600}small{display:block;margin-top:6px}
+#pocket{position:fixed;inset:0;background:#000;color:#555;display:none;place-items:center;text-align:center;touch-action:none;user-select:none;-webkit-user-select:none}
+</style></head><body>
+<svg id="map"></svg>
+<div id="panel">
+<p id="msg" aria-live="polite">Loading Mammoth’s lifts and runs…</p>
+<select id="dest" aria-label="Destination"><option value="">Choose a lift or lodge</option></select>
+<div class="row"><button id="go">Start directions</button><button id="friend">Meet a friend</button><button id="dark">Pocket screen</button></div>
+<small>Test version. Obey posted signs and closures; this app doesn’t know what’s open. Map data © OpenStreetMap contributors.</small>
+</div>
+<div id="pocket">Screen locked for your pocket.<br>Hold for 2 seconds to unlock.</div>
+<script>
+const $=id=>document.getElementById(id), svg=$('map');
+const BOX='37.60,-119.07,37.68,-118.97';
+const COLORS={novice:'#238636',easy:'#238636',intermediate:'#1668c7',advanced:'#111',expert:'#111',lift:'#c62828'};
+let nodes=[],edges=[],adj=[],places=[],me=null,friend=null,route=null,target=null,picking=false,gps=false,said='',view;
+const K=Math.cos(37.63*Math.PI/180);
+const xy=(lat,lon)=>({x:(lon+119.02)*111320*K,y:-(lat-37.64)*111320});
+const dist=(a,b)=>Math.hypot(a.x-b.x,a.y-b.y);
+const say=t=>{$('msg').textContent=t};
+function speak(t){if(t===said)return;said=t;speechSynthesis.cancel();speechSynthesis.speak(new SpeechSynthesisUtterance(t))}
+
+async function load(){
+  const q=`[out:json][timeout:40];(way["piste:type"="downhill"](${BOX});way["aerialway"](${BOX});nwr["amenity"~"restaurant|cafe"](${BOX}););out body geom;`;
+  let data;
+  try{
+    const r=await fetch('https://overpass-api.de/api/interpreter',{method:'POST',body:new URLSearchParams({data:q})});
+    if(!r.ok)throw 0;
+    data=await r.json();
+    try{localStorage.setItem('mammoth',JSON.stringify(data))}catch(e){}
+  }catch(e){
+    try{data=JSON.parse(localStorage.getItem('mammoth'))}catch(e2){}
+  }
+  if(!data){say('Couldn’t load the map. Check your signal and reload.');return}
+  build(data.elements);
+}
+
+function build(els){
+  const ids={},ends=[];
+  const node=(id,g)=>ids[id]??(ids[id]=nodes.push(xy(g.lat,g.lon))-1);
+  for(const e of els){
+    const t=e.tags||{};
+    if(t.amenity){
+      const c=e.lat?e:e.geometry?.[0]||e.bounds&&{lat:e.bounds.minlat,lon:e.bounds.minlon};
+      if(c&&t.name)places.push({name:t.name,p:xy(c.lat,c.lon)});
+      continue;
+    }
+    if(!e.geometry||t.area==='yes')continue;
+    const lift=!!t.aerialway;
+    if(lift&&!/chair_lift|gondola|cable_car|drag_lift|t-bar|platter|rope_tow|magic_carpet|mixed_lift/.test(t.aerialway))continue;
+    // Unrated and ungroomed freeride runs are left out
+    const level=lift?'lift':t['piste:difficulty'];
+    if(!COLORS[level])continue;
+    const n=e.nodes.map((id,i)=>node(id,e.geometry[i]));
+    const name=t.name||t['piste:name']||(t.ref?'Chair '+t.ref:lift?'the lift':'the connector run');
+    for(let i=1;i<n.length;i++){
+      const len=dist(nodes[n[i-1]],nodes[n[i]]);
+      edges.push({a:n[i-1],b:n[i],len,name,level,cost:lift?len/4+(i===1?300:0):len/6});
+    }
+    ends.push(n[0],n[n.length-1]);
+    if(lift&&t.name)places.push({name:t.name+' (bottom)',p:nodes[n[0]]});
+  }
+  // Join way ends that nearly touch but aren’t connected in the map data
+  for(const i of ends)nodes.forEach((p,j)=>{
+    const d=dist(nodes[i],p);
+    if(i!==j&&d<35)for(const [a,b] of [[i,j],[j,i]])edges.push({a,b,len:d,cost:d,name:null,level:'walk'});
+  });
+  adj=nodes.map(()=>[]);edges.forEach(e=>adj[e.a].push(e));
+  places.sort((a,b)=>a.name.localeCompare(b.name));
+  places.forEach((p,i)=>$('dest').add(new Option(p.name,i)));
+  const xs=nodes.map(n=>n.x),ys=nodes.map(n=>n.y);
+  view=[Math.min(...xs),Math.min(...ys),Math.max(...xs)-Math.min(...xs),Math.max(...ys)-Math.min(...ys)];
+  draw();say('Tap the map to set where you are, or allow GPS.');
+  navigator.geolocation?.watchPosition(pos=>{
+    const p=xy(pos.coords.latitude,pos.coords.longitude);
+    if(pos.coords.accuracy<60&&nodes.some(n=>dist(n,p)<500)){gps=true;me=p;update();draw()}
+  },()=>{},{enableHighAccuracy:true});
+}
+
+const nearest=p=>nodes.reduce((best,n,i)=>adj[i].length&&dist(n,p)<best[1]?[i,dist(n,p)]:best,[-1,1e9])[0];
+
+function search(from){
+  const cost=Array(nodes.length).fill(Infinity),prev=[],heap=[[0,from]];
+  cost[from]=0;
+  while(heap.length){
+    heap.sort((a,b)=>b[0]-a[0]);
+    const [c,i]=heap.pop();
+    if(c>cost[i])continue;
+    for(const e of adj[i])if(c+e.cost<cost[e.b]){cost[e.b]=c+e.cost;prev[e.b]=e;heap.push([cost[e.b],e.b])}
+  }
+  return {cost,path(to){const out=[];for(let i=to;i!==from&&prev[i];i=prev[i].a)out.unshift(prev[i]);return out}};
+}
+
+function start(){
+  if(!me||!target){say('Set your location and pick a destination first.');return}
+  const from=nearest(me),to=nearest(target.p),s=search(from);
+  if(!isFinite(s.cost[to])){route=null;say('No route to '+target.name+' on runs you can ski here. Check the trail map.');draw();return}
+  route=s.path(to);said='';
+  update(Math.round(s.cost[to]/60));draw();
+}
+
+function offBy(p,e){
+  const a=nodes[e.a],b=nodes[e.b],dx=b.x-a.x,dy=b.y-a.y;
+  const t=Math.max(0,Math.min(1,((p.x-a.x)*dx+(p.y-a.y)*dy)/(dx*dx+dy*dy||1)));
+  return Math.hypot(p.x-a.x-t*dx,p.y-a.y-t*dy);
+}
+const phrase=e=>(e.level==='lift'?'take ':'ski ')+e.name+(e.level==='expert'?', double black':'');
+
+function update(mins){
+  if(!route)return;
+  if(dist(me,target.p)<50){speak('You have arrived at '+target.name);say('You’ve arrived.');route=null;return}
+  let at=0,best=1e9;
+  route.forEach((e,i)=>{const d=offBy(me,e);if(d<best){best=d;at=i}});
+  if(gps&&best>70&&mins===undefined){start();return}
+  const rest=route.slice(at).filter(e=>e.name);
+  if(!rest.length){say('Head to '+target.name+'.');speak('Head to '+target.name);return}
+  const now=rest[0],k=rest.findIndex(e=>e.name!==now.name),next=k<0?null:rest[k];
+  const left=rest.slice(0,k<0?rest.length:k).reduce((s,e)=>s+e.len,0);
+  const text=next&&left<80?'Coming up, '+phrase(next):'Now '+phrase(now)+(next?', then '+phrase(next):' to '+target.name);
+  say(text+(mins?` (about ${mins} min)`:''));speak(text);
+}
+
+function meet(){
+  const a=search(nearest(me)),b=search(nearest(friend));
+  let best=null;
+  for(const p of places){
+    const i=nearest(p.p),x=a.cost[i],y=b.cost[i];
+    if(!best||Math.max(x,y)<best.t)best={p,t:Math.max(x,y),x,y};
+  }
+  if(!best||!isFinite(best.t)){say('No spot you can both reach on runs you can ski here.');return}
+  target=best.p;$('dest').value=places.indexOf(target);start();
+  say(`Meet at ${target.name}: you ${Math.round(best.x/60)} min, friend ${Math.round(best.y/60)} min. Tell your friend.`);
+}
+
+function draw(){
+  if(!view)return;
+  const [x,y,w,h]=view,u=w/100;
+  svg.setAttribute('viewBox',view.join(' '));
+  const line=(e,c,s)=>`<line x1="${nodes[e.a].x}" y1="${nodes[e.a].y}" x2="${nodes[e.b].x}" y2="${nodes[e.b].y}" stroke="${c}" stroke-width="${s}" stroke-linecap="round"/>`;
+  const dot=(p,c,l)=>p?`<circle cx="${p.x}" cy="${p.y}" r="${u*1.8}" fill="${c}" stroke="#fff" stroke-width="${u/2}"/><text x="${p.x+u*2}" y="${p.y}" font-size="${u*4}" font-weight="700">${l}</text>`:'';
+  svg.innerHTML=edges.filter(e=>e.level!=='walk').map(e=>line(e,COLORS[e.level],u*(e.level==='lift'?.3:.6))).join('')
+    +(route||[]).map(e=>line(e,'#ffab00',u*1.4)).join('')
+    +dot(target?.p,'#ffab00','Go')+dot(friend,'#8e24aa','Friend')+dot(me,'#0091ff','You');
+}
+
+// Drag to pan, pinch to zoom, tap to place a dot
+const touches=new Map();let moved=0;
+const toMap=e=>new DOMPoint(e.clientX,e.clientY).matrixTransform(svg.getScreenCTM().inverse());
+svg.onpointerdown=e=>{if(!touches.size)moved=0;touches.set(e.pointerId,e);svg.setPointerCapture(e.pointerId)};
+svg.onpointermove=e=>{
+  const old=touches.get(e.pointerId);if(!old||!view)return;
+  moved+=Math.hypot(e.clientX-old.clientX,e.clientY-old.clientY);
+  const other=[...touches.values()].find(t=>t.pointerId!==e.pointerId);
+  if(other){
+    const gap=p=>Math.hypot(p.clientX-other.clientX,p.clientY-other.clientY);
+    const f=gap(old)/(gap(e)||1),c=toMap(other);
+    view=[c.x+(view[0]-c.x)*f,c.y+(view[1]-c.y)*f,view[2]*f,view[3]*f];moved=99;
+  }else{const a=toMap(old),b=toMap(e);view[0]+=a.x-b.x;view[1]+=a.y-b.y}
+  touches.set(e.pointerId,e);draw();
+};
+svg.onpointerup=e=>{
+  touches.delete(e.pointerId);
+  if(moved>8||!view)return;
+  const p=toMap(e);
+  if(picking){friend={x:p.x,y:p.y};picking=false;meet()}
+  else{me={x:p.x,y:p.y};gps=false;say('Location set.');if(route)start()}
+  draw();
+};
+svg.onpointercancel=e=>touches.delete(e.pointerId);
+
+$('dest').onchange=e=>{target=places[e.target.value];route=null;draw()};
+$('go').onclick=()=>{speak('Starting directions');start()};
+$('friend').onclick=()=>{if(!me){say('Set your location first.');return}speak('Choose your friend');picking=true;say('Ask your friend where they are, then tap that spot.')};
+let lock,timer;
+const awake=async()=>{try{lock=await navigator.wakeLock.request('screen')}catch(e){say('Couldn’t keep the screen on. Set Auto-Lock to Never.')}};
+$('dark').onclick=()=>{$('pocket').style.display='grid';awake()};
+$('pocket').onpointerdown=()=>timer=setTimeout(()=>{$('pocket').style.display='none';lock?.release()},2000);
+$('pocket').onpointerup=$('pocket').onpointercancel=()=>clearTimeout(timer);
+document.onvisibilitychange=()=>{if(!document.hidden&&$('pocket').style.display==='grid')awake()};
+load();
+navigator.serviceWorker?.register('sw.js');
+</script></body></html>
